@@ -26,6 +26,9 @@ hpke = { version = "0.15.1", default-features = false, features = ["alloc", "get
 hmac = "0.13"
 # The app passes in its own client, with its TLS and trust settings.
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }
+# TLS for the server's calls to Stripe, through ring: it cross-compiles
+# with the C toolchain the image already has.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

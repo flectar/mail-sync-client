@@ -15,8 +15,10 @@ the mail provider as before.
 - **Device:** holds its own signing key and KEM key in its operating system's
   key store, plus the group's root keys.
 - **Record:** an encrypted blob with a random 16-byte id. The server stores
-  the newest version of each record. A deleted record leaves a **tombstone**
-  without payload.
+  the newest version of each record. Deleting a record stores a sealed
+  deletion, a version of the record like any other (§4.5). A deletion the
+  server records itself leaves a **tombstone** without payload, which
+  devices never take for a deletion (§8).
 - **Sequence number (`seq`):** every record change gets the next one in its
   group. The server assigns it, so no device clock ever orders changes.
 - **Membership chain:** a hash-chained list of signed operations that says
@@ -132,20 +134,36 @@ Each derivation and signature is bound to one purpose by an ASCII label:
 
 ### 4.5 Records
 
-- **Plaintext:** UTF-8 JSON that the server never sees:
+- **Plaintext:** UTF-8 JSON that the server never sees. A change carries
+  the item:
 
   ```json
-  {"v": 1, "collection": "pref", "schema": 1,
+  {"v": 2, "collection": "pref", "schema": 1,
    "stamp": {"ms": 1762400000000, "counter": 0, "device": "<device id>"},
    "body": {}}
   ```
 
-  - `collection` must match the record's tag (§4.6); readers check it.
+  A deletion carries neither `schema` nor `body`:
+
+  ```json
+  {"v": 2, "collection": "pref",
+   "stamp": {"ms": 1762400000000, "counter": 1, "device": "<device id>"},
+   "deleted": true}
+  ```
+
+  - `v` is 2. Version 1 records, written before deletions were sealed, are
+    always changes, and readers still open them. Readers refuse other
+    versions, a version 1 record that says `deleted`, and a record that is
+    both or neither.
+  - `collection` must match the record's tag (§4.6); readers check it. A
+    deletion names the collection of the item it deletes.
   - `schema` versions the collection's `body`, which the application
     defines. Applications keep unknown fields when they rewrite a body.
   - `stamp` is a hybrid logical clock: wall-clock milliseconds that never run
     backwards on a device and always move past every stamp it has seen, a
-    counter, and the writing device. Stamps compare in that order.
+    counter, and the writing device. Stamps compare in that order. A
+    deletion is stamped like a change, so it is newer than every version
+    its writer saw.
   - Readers ignore unknown top-level fields, so new ones must be safe to
     drop.
 - **Padding:** append `0x80`, then zeros up to the next multiple of 256 bytes.
@@ -155,7 +173,10 @@ Each derivation and signature is bound to one purpose by an ASCII label:
   `aad = RECORD_AAD || group_id || record_id || tag || u64be(epoch)`.
 
 The associated data binds a ciphertext to its group, record, collection and
-epoch, so a server cannot move it elsewhere.
+epoch, so a server cannot move it elsewhere. Only holders of the record
+key can seal a deletion: the server can drop a record or mark it deleted,
+but devices take neither for a deletion (§8). Padded and sealed, a deletion
+is as long as a small change.
 
 ### 4.6 Collection tags
 
@@ -211,7 +232,9 @@ do so. The two devices then exchange three messages through it:
 | 2 | join result | existing device | `0x01 \|\| 0x01 \|\| u64be(index of the add_device operation)`, or `0x01 \|\| 0x02` if declined |
 
 - **Invite:** the group's server URL may differ from the server holding the
-  slot. The head is the latest chain head the existing device has verified.
+  slot. It must use HTTPS, or plain HTTP to a loopback address for tests,
+  without user, password, query or fragment; a new device refuses any other.
+  The head is the latest chain head the existing device has verified.
 - **Join request:** device keys are encoded as in §5.1, and the binding
   signature is the one `add_device` carries (§5.2), made for the invited
   group.
@@ -220,7 +243,8 @@ do so. The two devices then exchange three messages through it:
   unwraps its root key and checks the commitment (§4.4).
 
 **With a QR code:** the code carries the slot's server, the slot id and a
-pairing secret of 32 random bytes:
+pairing secret of 32 random bytes. The slot's server follows the invite's
+rule for URLs:
 
 ```
 flectar-mail-sync:pair?v=1&server=<percent-encoded URL>&slot=<slot id>&secret=<secret>
@@ -236,13 +260,14 @@ an eight-digit code (§6.12), which the user types on the new device. The
 messages travel in the clear, and the user compares **approval words** on
 both screens before the existing device adds the new one:
 
-1. Compute `SHA-256(FINGERPRINT || group_id || head_hash || device_id || sign_public_key || u64be(len(kem_public_key)) || kem_public_key)`.
+1. Compute `SHA-256(FINGERPRINT || group_id || head_hash || u64be(len(server_url)) || server_url || device_id || sign_public_key || u64be(len(kem_public_key)) || kem_public_key)`,
+   where `server_url` is the invite's, as UTF-8.
 2. Take its first 66 bits.
 3. Read them as six 11-bit indices into the BIP39 English list.
 
-The existing device computes them from its own group and head and the keys it
+The existing device computes them from the invite it sent and the keys it
 received; the new device from the invite it received and its own keys. They
-differ if a server swapped the keys, the group or the head.
+differ if a server swapped the keys, the group, the head or the server URL.
 
 ### 4.10 Files
 
@@ -467,7 +492,9 @@ none. The request must carry `Content-Length`, or it answers `411`; one
 longer than `maxRequestBytes` answers `413` before its body is read.
 
 - **Put:** `{"recordId", "expectedSeq", "tag", "epoch", "nonce", "ciphertext"}`.
-- **Delete:** `{"recordId", "expectedSeq", "deleted": true}`.
+- **Delete:** `{"recordId", "expectedSeq", "deleted": true}`. It leaves a
+  tombstone. Devices delete records with sealed deletions, which are puts
+  (§4.5), and use this only to compact old ones (§8).
 
 Rules:
 - A `ciphertext` has at least 272 bytes, the length of an empty record
@@ -494,7 +521,8 @@ This endpoint is for device sessions only.
 
 Returns records and tombstones with `seq > N`, oldest first, read from one
 snapshot: `{"records": [...], "highSeq", "more"}`. A tombstone carries only
-`recordId`, `seq` and `"deleted": true`.
+`recordId`, `seq` and `"deleted": true`. Nothing proves who made it, so
+devices take it for the server's word, not a member's deletion (§8).
 
 - **Paging:** if `more` is true, ask again with `since` set to the last
   `seq`. `limit` defaults to, and is capped at, `maxPageRecords`. A page
@@ -504,8 +532,8 @@ snapshot: `{"records": [...], "highSeq", "more"}`. A tombstone carries only
   period (180 days by default). The group's horizon is the highest dropped
   `seq`.
   - `0 < since < horizon` answers `410 gone`.
-  - `since = 0` is always allowed and reads the whole group. A client must
-    then delete local records that are not in it.
+  - `since = 0` is always allowed and reads the whole group. A record
+    missing from it is no reason to delete anything (§8).
 
 ### 6.7 `GET /v1/groups/{group}/events`
 
@@ -724,8 +752,10 @@ Servers that don't charge ignore `noTrial`.
 
 **Uploads.** While the group's status is `expired`, a commit that stores
 records answers `402 payment_required`. Everything else keeps working:
-reading, deleting records, adding and removing devices, and deleting the
-group. A paid period stays usable for 3 days after `paidUntil` while the
+reading, deleting records (§6.5), adding and removing devices, and deleting
+the group. A device's own deletions are sealed records (§4.5), which it
+stores like changes, so they wait for the payment with its other changes.
+A paid period stays usable for 3 days after `paidUntil` while the
 renewal arrives. A `past_due` group may upload for 14 days from the first
 failed payment, however often its period renews unpaid; after that it stays
 `past_due` and its uploads answer `402` until the payment goes through, so
@@ -911,7 +941,8 @@ opening it.
 - a seen mark: the highest `seq` it knows the server reached, from reads
   and from its own commits
 - a mirror: for each record, the last server version and the newest stamp
-  seen, even after a deletion. It is the base of three-way merges.
+  seen. A deletion stays mirrored with its stamp and collection. It is the
+  base of three-way merges.
 - an outbox: local changes not yet committed, each stamped when made
 
 **Logging in** (§6.4): on `challenge_expired`, the device logs in again
@@ -919,9 +950,16 @@ with a new challenge, a few times, then tries again later. On
 `device_unknown`, the server may have lost the group, so the device creates
 it again from its genesis (step 6). If it exists (`409`), the server lost at
 most the operation that added this device, which another device appends
-again: the device keeps everything and tries again later. Only
-`device_removed` and `group_deleted` are final, and only then does a device
-leave the group and drop its keys.
+again: the device keeps everything and tries again later.
+
+A device leaves the group and drops its keys only once the chain it
+verified shows its removal or the group's deletion. A `device_removed` or
+`group_deleted` answer can't show either: a removed device's sessions end
+before it could read its removal, and a deleted group's chain is gone. Such
+an answer is all a device hears of a removal made on another device, and
+also what a server that lies would say. So the device stops syncing, keeps
+its keys and state, and asks again much later; the user decides whether to
+set it up again.
 
 One sync cycle:
 
@@ -932,29 +970,47 @@ One sync cycle:
    of changes or operations that says more follow and brings nothing new
    is an error, so a faulty server can't keep a device asking forever.
    - Decrypt each record and merge it into local state against the mirror.
+     A sealed deletion deletes the item, like any change.
    - A version whose stamp is older than the mirror's newest was rolled back
-     by the server. The device refuses it and commits its own version again,
+     by the server, such as the last change before a deletion. The device
+     refuses it and commits its own version again, its deletion included,
      on the server's `seq`.
+   - A tombstone deletes nothing. Over a record the device has, the device
+     keeps it and commits it again, on the tombstone's `seq`. Over a
+     mirrored deletion, the deletion stands, now on that `seq`.
    - A record that does not decrypt or parse is skipped and reported, so
      one bad record cannot stop sync.
 3. **Push:** commit the outbox with `expectedSeq` taken from the mirror.
    A record larger than `maxRecordBytes` stays in the outbox, reported,
-   and the rest goes.
+   and the rest goes. The deletion of a record the server never had needs
+   no commit; the deletion of one it had and lost is committed as a new
+   record, so devices that kept the item delete it too.
    - `409 conflict`: pull again, merge, and retry. A conflicting version the
      pull could not read is written over: the change is committed again on
      the `seq` the conflict named.
    - `409 stale_epoch`: read the chain, fetch the new root key, seal again.
-   - `402 payment_required`: commit only the outbox's deletions, which the
-     group may still make, then stop. What was pulled stays applied, and the
-     other changes wait until the group pays (§6.14).
+   - `402 payment_required`: stop. What was pulled stays applied, and the
+     outbox, deletions included, waits until the group pays (§6.14).
    - `507 quota_exceeded`, `507 server_full` or `413 payload_too_large`:
      stop pushing, and report it. What was pulled stays applied.
-4. **`410 gone`:** read the whole group from `since=0`, then forget mirrored
-   records that are not in it. Their deletions expired.
+   - **Compaction:** once the outbox is empty, a mirrored sealed deletion
+     stamped more than 180 days ago gives way to a tombstone: the device
+     deletes the record (§6.5) on the deletion's `seq`, and keeps the
+     deletion mirrored. The server drops the tombstone after its retention
+     (§6.6), so deletions don't fill a group's storage for good. A device
+     that missed the deletion meets the tombstone, or nothing, keeps the
+     item and commits it again (steps 2 and 4); a device that mirrors the
+     deletion refuses that older version and seals the deletion again over
+     it, to be compacted again.
+4. **`410 gone`:** read the whole group from `since=0`. A mirrored record
+   that is not in it lost a tombstone, which proved nothing (step 2): the
+   device keeps it and commits it again, as a new record. A mirrored
+   deletion stands, with nothing on the server.
 5. **Rollback:** a server `highSeq` below the seen mark means the server lost
    data, for example after a restore from backup.
    - Read the whole group from `since=0`.
    - Commit again the versions the server lacks or holds older copies of.
+     A deletion the server lacks stands, with nothing on the server.
    - Take the server's `highSeq` as the new seen mark.
 6. **Lost chain:** if the server's chain is a prefix of the device's, the
    device appends the missing operations again, with the wraps each one
@@ -992,6 +1048,7 @@ the ones clients must respect.
 | Challenge lifetime | 120 s |
 | Session lifetime | 1 h |
 | Tombstone retention | 180 days |
+| Sealed deletion, before devices compact it (§8) | 180 days |
 | Sealed file | 26 MiB |
 | File bytes per group | 512 MiB; 32 MiB for a group that doesn't pay |
 | Files per group | 1000; 20 for a group that doesn't pay |
@@ -1010,18 +1067,25 @@ the ones clients must respect.
   - timing
   - the connecting addresses, which it does not log by default
 - **What it cannot do:**
-  - read records or learn their kind
+  - read records or learn their kind, or tell a deletion from a change
   - move a ciphertext to another record
+  - delete a record on devices: only a holder of the group's keys can seal
+    a deletion, and devices take neither a tombstone nor a record missing
+    from a full read for one (§8)
+  - bring a deleted record back: the last change before the deletion is
+    older than the deletion, and devices refuse older versions (§4.5)
   - log in as a device
   - add a device: every operation is signed by a member, and devices verify
     the chain
+  - make a device leave its group: a device drops its keys only when the
+    verified chain shows its removal (§8)
   - slip a root key of its own to devices: unwrapped keys must match the
     chain's commitment
 - **Rollback detection:**
   - A server that rolls a group back is detected through `highSeq` and the
     seen mark (§8).
-  - A server that rolls one record back is detected through the record's
-    stamp (§4.5).
+  - A server that rolls one record back, even to before its deletion, is
+    detected through the record's stamp (§4.5).
   - A server that rolls the chain back is detected because devices keep the
     chain they verified, and they append the lost operations again.
   - A server can withhold a record or a deletion from a device that never saw
@@ -1044,7 +1108,9 @@ the ones clients must respect.
   server know them, and a paying group's id also reaches the payment
   provider (§6.14).
 - **Removed devices:** a removed device keeps what it already saw. After
-  `rotate`, it cannot read anything new.
+  `rotate`, it cannot read anything new. It still holds the root keys of
+  the epochs it was in, so a server that works with it can serve versions
+  sealed under them, changes and deletions alike, and devices take them.
 - **Pairing:**
   - Root keys never pass through a slot: they are wrapped to the new
     device's KEM key and checked against the chain's commitment.
@@ -1052,5 +1118,5 @@ the ones clients must respect.
     the message's index.
   - With a short code, the server, or whoever guesses the code first, can
     read the invite: the group id, the chain head and the server URL, none of
-    them secret. It can only add its own keys if the user accepts approval
-    words that differ.
+    them secret. It can only add its own keys, or send the new device to
+    another server, if the user accepts approval words that differ.

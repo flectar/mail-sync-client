@@ -22,6 +22,27 @@ const QR_SCHEME: &str = "flectar-mail-sync";
 /// One read waits this long for the other device, then asks again.
 const POLL: Duration = Duration::from_secs(25);
 
+/// Whether a server address that pairing hands over, in an invite or a QR
+/// code, is one a device may sign in to: HTTPS, or plain HTTP to this
+/// machine only, as tests run their servers. A session must never cross a
+/// network in the clear.
+fn secure_server_url(server_url: &str) -> bool {
+    let Ok(url) = Url::parse(server_url) else {
+        return false;
+    };
+    let loopback = match url.host() {
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        None => return false,
+    };
+    (url.scheme() == "https" || (url.scheme() == "http" && loopback))
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
 /// How the two devices protect their messages.
 #[derive(Clone, Debug)]
 enum Channel {
@@ -119,9 +140,13 @@ impl Slot {
         if field("v")? != "1" {
             return Err(Error::NotAPairingCode);
         }
+        let server = field("server")?;
+        if !secure_server_url(&server) {
+            return Err(Error::NotAPairingCode);
+        }
         let bytes = |name: &str| Bytes::decode(&field(name)?).ok_or(Error::NotAPairingCode);
         Ok(Self {
-            http: Http::new(client.clone(), &field("server")?),
+            http: Http::new(client.clone(), &server),
             slot_id: bytes("slot")?.to_array().ok_or(Error::NotAPairingCode)?,
             channel: Channel::Sealed(PairingSecret::from_bytes(
                 bytes("secret")?.to_array().ok_or(Error::NotAPairingCode)?,
@@ -181,6 +206,7 @@ impl Invitation {
             words: approval_words(
                 &self.invite.group_id,
                 &self.invite.head_hash,
+                &self.invite.server_url,
                 &request.device,
             ),
             request,
@@ -331,6 +357,11 @@ impl Joining {
     /// approval words to show while the user compares them.
     pub async fn request(&mut self) -> Result<[&'static str; 6]> {
         let invite = Invite::decode(&self.slot.take(INVITE_INDEX).await?)?;
+        if !secure_server_url(&invite.server_url) {
+            return Err(Error::Untrusted(
+                "the invitation names a sync server without HTTPS",
+            ));
+        }
         let identity = DeviceIdentity::generate(&invite.server_url, invite.group_id)?;
         let keys = identity.keys()?;
         let request = JoinRequest {
@@ -342,7 +373,12 @@ impl Joining {
         self.slot
             .put(JOIN_REQUEST_INDEX, &request.encode()?)
             .await?;
-        let words = approval_words(&invite.group_id, &invite.head_hash, &request.device);
+        let words = approval_words(
+            &invite.group_id,
+            &invite.head_hash,
+            &invite.server_url,
+            &request.device,
+        );
         self.invite = Some(invite);
         self.identity = Some(identity);
         Ok(words)
@@ -371,5 +407,56 @@ impl Joining {
             Err(Error::LoginRefused) => Err(Error::PairingExpired),
             other => other,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_only_hands_over_servers_reached_safely() {
+        for trusted in [
+            "https://mail-sync.flectar.com",
+            "https://sync.example.org:8443/base",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "http://localhost:8080",
+        ] {
+            assert!(secure_server_url(trusted), "{trusted}");
+        }
+        for refused in [
+            "http://sync.example.org",
+            "http://192.168.1.2:8080",
+            "ftp://sync.example.org",
+            "https://user:secret@sync.example.org",
+            "https://sync.example.org/?next=1",
+            "https://sync.example.org/#here",
+            "sync.example.org",
+            "",
+        ] {
+            assert!(!secure_server_url(refused), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_qr_code_for_a_server_without_https_is_not_one() {
+        let secret = Bytes::from([1u8; 32]).encode();
+        let slot = Bytes::from([2u8; 16]).encode();
+        let code = |server: &str| {
+            let mut uri = Url::parse("flectar-mail-sync:pair").unwrap();
+            uri.query_pairs_mut()
+                .append_pair("v", "1")
+                .append_pair("server", server)
+                .append_pair("slot", &slot)
+                .append_pair("secret", &secret);
+            uri.to_string()
+        };
+        let client = crate::fake::http();
+        assert!(Slot::from_uri(&client, &code("https://sync.example.org")).is_ok());
+        assert!(matches!(
+            Slot::from_uri(&client, &code("http://sync.example.org")),
+            Err(Error::NotAPairingCode)
+        ));
     }
 }

@@ -226,18 +226,21 @@ impl JoinResult {
 /// Six words both devices show when a device is added with a short code
 /// instead of a QR code.
 ///
-/// They cover the new device's keys and the group's chain head, so a server
-/// that swapped either the keys or the group shows different words on one
-/// side.
+/// They cover the new device's keys, and the group, its chain head and its
+/// server's address as the invite names them, so a server that swapped any
+/// of them shows different words on one side.
 pub fn approval_words(
     group_id: &[u8; 16],
     head_hash: &[u8; 32],
+    server_url: &str,
     device: &DeviceKeys,
 ) -> [&'static str; 6] {
     let mut hasher = Sha256::new();
     hasher.update(label::FINGERPRINT);
     hasher.update(group_id);
     hasher.update(head_hash);
+    hasher.update((server_url.len() as u64).to_be_bytes());
+    hasher.update(server_url.as_bytes());
     hasher.update(device.device_id);
     hasher.update(device.sign_public_key);
     hasher.update((device.kem_public_key.len() as u64).to_be_bytes());
@@ -353,14 +356,19 @@ mod tests {
 
     #[test]
     fn approval_words_change_with_any_input() {
-        let words = approval_words(&[4; 16], &[5; 32], &device());
-        assert_eq!(words, approval_words(&[4; 16], &[5; 32], &device()));
-        assert_ne!(words, approval_words(&[9; 16], &[5; 32], &device()));
-        assert_ne!(words, approval_words(&[4; 16], &[9; 32], &device()));
+        let server = "https://sync.example.org";
+        let words = approval_words(&[4; 16], &[5; 32], server, &device());
+        assert_eq!(words, approval_words(&[4; 16], &[5; 32], server, &device()));
+        assert_ne!(words, approval_words(&[9; 16], &[5; 32], server, &device()));
+        assert_ne!(words, approval_words(&[4; 16], &[9; 32], server, &device()));
+        assert_ne!(
+            words,
+            approval_words(&[4; 16], &[5; 32], "https://sync.example.net", &device())
+        );
         let swapped = DeviceKeys {
             sign_public_key: [9; 32],
             ..device()
         };
-        assert_ne!(words, approval_words(&[4; 16], &[5; 32], &swapped));
+        assert_ne!(words, approval_words(&[4; 16], &[5; 32], server, &swapped));
     }
 }

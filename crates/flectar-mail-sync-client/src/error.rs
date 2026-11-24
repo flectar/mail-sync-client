@@ -4,6 +4,25 @@ use std::time::Duration;
 /// An error a [`crate::Store`] reports.
 pub type StoreError = Box<dyn std::error::Error + Send + Sync>;
 
+/// What a server that turned a device away said: see
+/// [`Error::Unconfirmed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claim {
+    /// `device_removed`: this device was removed from the group.
+    Removed,
+    /// `group_deleted`: the group was deleted.
+    GroupDeleted,
+}
+
+impl std::fmt::Display for Claim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Removed => "this device was removed from the sync group",
+            Self::GroupDeleted => "the sync group was deleted",
+        })
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("could not reach the sync server: {0}")]
@@ -31,10 +50,22 @@ pub enum Error {
     /// [`Error::GroupDeleted`] are the final answers.
     #[error("the sync server did not accept this device's login")]
     LoginRefused,
+    /// The chain this device verified shows its removal from the group.
+    /// Final: the device has left, and may drop its keys.
     #[error("this device was removed from the sync group")]
     Removed,
+    /// The chain this device verified shows the group's deletion. Final.
     #[error("the sync group was deleted")]
     GroupDeleted,
+    /// The server turned this device away as removed (`device_removed`), or
+    /// its group as deleted (`group_deleted`), and the chain this device
+    /// verified shows neither. A removed device can't read the chain any
+    /// more, and a deleted group's chain is gone, so this is all a device
+    /// hears of a removal or a deletion made on another device; it is also
+    /// what a server that lies would say. Not proof: keep the device's keys
+    /// and state, stop syncing, and ask again much later.
+    #[error("the sync server says {0}, which the chain this device verified doesn't show")]
+    Unconfirmed(Claim),
     /// The group's free trial or paid period ended on a server that
     /// charges. Uploads wait for a payment; downloads go on.
     #[error("the sync subscription has ended")]
@@ -158,5 +189,6 @@ mod tests {
         assert!(answer(401, ErrorCode::ChallengeExpired).is_transient());
         assert!(!Error::Removed.is_transient());
         assert!(!Error::GroupDeleted.is_transient());
+        assert!(!Error::Unconfirmed(Claim::Removed).is_transient());
     }
 }

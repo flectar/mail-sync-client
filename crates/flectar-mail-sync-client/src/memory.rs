@@ -4,7 +4,7 @@
 
 use crate::client::Secrets;
 use crate::clock::Clock;
-use crate::engine::{Entry, Mirrored, Pending, Remote, Store};
+use crate::engine::{Content, Entry, Mirrored, Pending, Remote, Store};
 use crate::error::StoreError;
 use crate::identity::ChainOp;
 use std::collections::BTreeMap;
@@ -24,11 +24,27 @@ pub struct MemoryStore {
 
 impl MemoryStore {
     /// A local change: the app's state changes at once, and the change
-    /// waits for upload.
+    /// waits for upload. `None` deletes the record's item.
     pub fn change(&mut self, clock: &Clock, record_id: [u8; 16], entry: Option<Entry>) {
-        match &entry {
-            Some(entry) => self.entries.insert(record_id, entry.clone()),
-            None => self.entries.remove(&record_id),
+        let content = match entry {
+            Some(entry) => {
+                self.entries.insert(record_id, entry.clone());
+                Content::Entry(entry)
+            }
+            None => {
+                // The deletion names the collection of what it deletes.
+                let collection = self
+                    .entries
+                    .remove(&record_id)
+                    .map(|entry| entry.collection)
+                    .or_else(|| {
+                        self.mirror
+                            .get(&record_id)
+                            .map(|mirrored| mirrored.content.collection().to_owned())
+                    })
+                    .unwrap_or_default();
+                Content::Deleted { collection }
+            }
         };
         let base_seq = self
             .mirror
@@ -40,7 +56,7 @@ impl MemoryStore {
                 record_id,
                 base_seq,
                 stamp: clock.now(),
-                entry,
+                content,
             },
         );
     }
@@ -70,18 +86,18 @@ impl Store for MemoryStore {
 
     fn apply(&mut self, changes: &[Remote], cursor: u64) -> Result<(), StoreError> {
         for change in changes {
-            let previous = self.mirror.get(&change.record_id).and_then(|m| m.stamp);
             self.mirror.insert(
                 change.record_id,
                 Mirrored {
                     seq: change.seq,
-                    stamp: change.stamp.or(previous),
-                    entry: change.entry.clone(),
+                    stamp: change.stamp,
+                    content: change.content.clone(),
+                    compacted: false,
                 },
             );
-            let local_wins = match (&change.entry, self.outbox.get(&change.record_id)) {
-                (None, _) | (_, None) => false,
-                (Some(_), Some(pending)) => change.stamp.is_none_or(|stamp| pending.stamp > stamp),
+            let local_wins = match (&change.content, self.outbox.get(&change.record_id)) {
+                (Content::Deleted { .. }, _) | (_, None) => false,
+                (Content::Entry(_), Some(pending)) => pending.stamp > change.stamp,
             };
             if local_wins {
                 if let Some(pending) = self.outbox.get_mut(&change.record_id) {
@@ -90,9 +106,9 @@ impl Store for MemoryStore {
                 continue;
             }
             self.outbox.remove(&change.record_id);
-            match &change.entry {
-                Some(entry) => self.entries.insert(change.record_id, entry.clone()),
-                None => self.entries.remove(&change.record_id),
+            match &change.content {
+                Content::Entry(entry) => self.entries.insert(change.record_id, entry.clone()),
+                Content::Deleted { .. } => self.entries.remove(&change.record_id),
             };
         }
         self.cursor = cursor;
@@ -112,8 +128,9 @@ impl Store for MemoryStore {
                 change.record_id,
                 Mirrored {
                     seq: *seq,
-                    stamp: Some(change.stamp),
-                    entry: change.entry.clone(),
+                    stamp: change.stamp,
+                    content: change.content.clone(),
+                    compacted: false,
                 },
             );
             match self.outbox.get_mut(&change.record_id) {
@@ -137,41 +154,58 @@ impl Store for MemoryStore {
         Ok(())
     }
 
-    fn forget(&mut self, record_ids: &[[u8; 16]]) -> Result<(), StoreError> {
-        for record_id in record_ids {
-            self.mirror.remove(record_id);
-            // Deleted elsewhere: the deletion wins over local edits.
-            if self
-                .outbox
-                .get(record_id)
-                .is_none_or(|pending| pending.base_seq > 0)
-            {
-                self.outbox.remove(record_id);
-                self.entries.remove(record_id);
-            }
-        }
-        Ok(())
-    }
-
     fn requeue(&mut self, record_id: &[u8; 16], base_seq: u64) -> Result<(), StoreError> {
         if let Some(pending) = self.outbox.get_mut(record_id) {
             pending.base_seq = base_seq;
             return Ok(());
         }
-        if let Some(mirrored) = self.mirror.get(record_id)
-            && let Some(stamp) = mirrored.stamp
-        {
+        if let Some(mirrored) = self.mirror.get(record_id) {
             self.outbox.insert(
                 *record_id,
                 Pending {
                     record_id: *record_id,
                     base_seq,
-                    stamp,
-                    entry: mirrored.entry.clone(),
+                    stamp: mirrored.stamp,
+                    content: mirrored.content.clone(),
                 },
             );
         }
         Ok(())
+    }
+
+    fn compacted(&mut self, record_id: &[u8; 16], seq: u64) -> Result<(), StoreError> {
+        let Some(mirrored) = self.mirror.get_mut(record_id) else {
+            return Ok(());
+        };
+        if !mirrored.content.is_deleted() {
+            return Ok(());
+        }
+        mirrored.seq = seq;
+        mirrored.compacted = true;
+        if let Some(pending) = self.outbox.get_mut(record_id) {
+            pending.base_seq = seq;
+        }
+        Ok(())
+    }
+
+    fn compactable(
+        &mut self,
+        before_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<([u8; 16], u64)>, StoreError> {
+        Ok(self
+            .mirror
+            .iter()
+            .filter(|(id, mirrored)| {
+                mirrored.content.is_deleted()
+                    && !mirrored.compacted
+                    && mirrored.seq > 0
+                    && mirrored.stamp.ms < before_ms
+                    && !self.outbox.contains_key(*id)
+            })
+            .take(limit)
+            .map(|(id, mirrored)| (*id, mirrored.seq))
+            .collect())
     }
 
     fn save_chain(&mut self, chain: &[ChainOp]) -> Result<(), StoreError> {

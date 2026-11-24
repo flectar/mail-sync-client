@@ -17,6 +17,8 @@ mod client;
 mod clock;
 mod engine;
 mod error;
+#[cfg(test)]
+mod fake;
 mod http;
 mod identity;
 mod memory;
@@ -25,8 +27,8 @@ mod sse;
 
 pub use client::{FileRef, Secrets, SyncClient};
 pub use clock::{Clock, Stamp};
-pub use engine::{Entry, Mirrored, Pending, Remote, Store, SyncReport};
-pub use error::{Error, Result, StoreError};
+pub use engine::{Content, Entry, Mirrored, Pending, Remote, Store, SyncReport};
+pub use error::{Claim, Error, Result, StoreError};
 pub use flectar_mail_sync_crypto::{GroupState, RecoveryCode};
 pub use flectar_mail_sync_proto::{
     Billing, BillingStatus, ErrorCode, FilesInfo, Info, Offer, Plan,

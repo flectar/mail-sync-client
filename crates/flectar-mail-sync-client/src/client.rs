@@ -2,7 +2,7 @@
 //! chain, root keys, and the operations that change membership.
 
 use crate::clock::{Clock, Stamp};
-use crate::error::{Error, Result};
+use crate::error::{Claim, Error, Result};
 use crate::http::Http;
 use crate::identity::{ChainOp, DeviceIdentity};
 use flectar_mail_sync_crypto::{
@@ -233,8 +233,8 @@ async fn login_with(
     }
 }
 
-/// Log in as `identity`'s device. Only [`Error::Removed`] and
-/// [`Error::GroupDeleted`] are final; [`Error::LoginRefused`] is not.
+/// Log in as `identity`'s device. A server that says the device was
+/// removed, or the group deleted, proves neither: [`Error::Unconfirmed`].
 async fn device_login(
     http: &Http,
     identity: &DeviceIdentity,
@@ -258,8 +258,8 @@ async fn device_login(
     })
     .await
     .map_err(|error| match error.code() {
-        Some(ErrorCode::DeviceRemoved) => Error::Removed,
-        Some(ErrorCode::GroupDeleted) => Error::GroupDeleted,
+        Some(ErrorCode::DeviceRemoved) => Error::Unconfirmed(Claim::Removed),
+        Some(ErrorCode::GroupDeleted) => Error::Unconfirmed(Claim::GroupDeleted),
         Some(ErrorCode::ChallengeExpired) => error,
         // `device_unknown`, or any refusal of a server from before the
         // codes: never taken for a removal.
@@ -426,7 +426,7 @@ impl SyncClient {
             other => other,
         };
         result.map_err(|error| match error.code() {
-            Some(ErrorCode::GroupDeleted) => Error::GroupDeleted,
+            Some(ErrorCode::GroupDeleted) => Error::Unconfirmed(Claim::GroupDeleted),
             Some(ErrorCode::PaymentRequired) => Error::PaymentRequired,
             _ => error,
         })
@@ -552,19 +552,23 @@ impl SyncClient {
 
     /// Fetch and verify new operations. If the server lost operations this
     /// device verified, append them again; if it lost the whole group,
-    /// create it again from the genesis. Fails if this device was removed
-    /// or the group deleted.
+    /// create it again from the genesis. Fails with [`Error::Removed`] or
+    /// [`Error::GroupDeleted`] once the verified chain shows either, and
+    /// with [`Error::Unconfirmed`] when only the server says so.
     pub async fn refresh(&self) -> Result<GroupState> {
         let mut chain = self.chain.lock().await;
-        self.pull_chain(&mut chain).await?;
+        let pulled = self.pull_chain(&mut chain).await;
         let state = chain.state.clone();
         drop(chain);
+        // What the chain verified here shows goes first: a server that
+        // turns this device away may be confirming it.
         if state.deleted {
             return Err(Error::GroupDeleted);
         }
         if !state.devices.contains_key(&self.identity.device_id()) {
             return Err(Error::Removed);
         }
+        pulled?;
         Ok(state)
     }
 
@@ -863,9 +867,9 @@ impl SyncClient {
     /// itself or deleted the group.
     async fn refresh_lenient(&self) -> Result<GroupState> {
         match self.refresh().await {
-            Err(Error::Removed | Error::GroupDeleted | Error::LoginRefused) => {
-                Ok(self.chain.lock().await.state.clone())
-            }
+            Err(
+                Error::Removed | Error::GroupDeleted | Error::Unconfirmed(_) | Error::LoginRefused,
+            ) => Ok(self.chain.lock().await.state.clone()),
             other => other,
         }
     }
@@ -1301,6 +1305,8 @@ impl SyncClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake::FakeServer;
+    use crate::memory::MemoryStore;
 
     #[test]
     fn damaged_secrets_are_refused_without_panicking() {
@@ -1344,5 +1350,65 @@ mod tests {
         assert_eq!(restored.roots[&2].as_bytes(), &[2; 32]);
         let bytes = secrets.to_bytes();
         assert!(Secrets::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_server_that_turns_a_device_away_proves_nothing() {
+        let server = FakeServer::start().await;
+        let (client, _) = SyncClient::create_group(crate::fake::http(), &server.url)
+            .await
+            .unwrap();
+        for (status, code, claim) in [
+            (403, "device_removed", Claim::Removed),
+            (410, "group_deleted", Claim::GroupDeleted),
+        ] {
+            server.state().refuse_logins = Some((status, code));
+            let refused = client.sync(&mut MemoryStore::default()).await.unwrap_err();
+            assert!(
+                matches!(refused, Error::Unconfirmed(said) if said == claim),
+                "{refused:?}"
+            );
+        }
+        server.state().refuse_logins = None;
+        assert!(client.sync(&mut MemoryStore::default()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_chain_proves_a_removal() {
+        let server = FakeServer::start().await;
+        let (client, code) = SyncClient::create_group(crate::fake::http(), &server.url)
+            .await
+            .unwrap();
+        let state = client.state().await;
+        let op = Op {
+            group_id: state.group_id,
+            index: 1,
+            prev_hash: state.head_hash,
+            created_at_ms: 0,
+            kind: OpKind::RemoveDevice(RemoveDevice {
+                authorizer: Authorizer::Recovery,
+                device_id: client.identity().device_id(),
+            }),
+        }
+        .encode()
+        .unwrap();
+        let signature = sign_op(&code.signing_key(), &op);
+        server.state().ops.push(flectar_mail_sync_proto::SignedOp {
+            index: 1,
+            op: Bytes(op),
+            signatures: vec![Bytes::from(signature)],
+        });
+        assert!(matches!(client.refresh().await, Err(Error::Removed)));
+        // The device as it starts again later, with the chain it verified,
+        // stays removed once the server turns it away.
+        server.state().refuse_logins = Some((403, "device_removed"));
+        let later = SyncClient::new(
+            crate::fake::http(),
+            client.secrets().await,
+            client.chain().await,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(later.refresh().await, Err(Error::Removed)));
     }
 }
